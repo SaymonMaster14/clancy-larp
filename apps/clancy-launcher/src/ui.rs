@@ -1,7 +1,7 @@
 //! The window: the header (name, version, status, language), the pages on the left (Game,
 //! Display, Quality, Controls, Advanced, Tools), the footer (close on play, PLAY), as
-//! `launcher.ps1` drew them, and the work behind them (the update check, the downloads, the
-//! update) on threads of their own so that the window is never held.
+//! `launcher.ps1` drew them, and the work behind them (the downloads) on threads of their
+//! own so that the window is never held. (This fork has no update check at all.)
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -14,7 +14,7 @@ use crate::paths::{self, Ask, GameExe, Kind, Root};
 use crate::settings::Settings;
 use crate::system::{self, Hardware, RES_SIZES};
 use crate::texts::{Lang, fmt, text};
-use crate::update::{self, Progress, Release};
+use crate::update::{self, Progress};
 use crate::{deps, play, services};
 
 mod ui_colors {
@@ -180,18 +180,11 @@ fn dark_title_bar() {
     unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(each), 0) };
 }
 
-enum Check {
-    Idle,
-    Checking(Receiver<Result<Option<Release>, String>>),
-    Latest,
-    New(Release),
-    Failed(String),
-    Dev,
-}
+// No update-check state in this fork: upstream's check is gone entirely (see `update.rs`),
+// so there is nothing to poll and no release can be offered or installed from here.
 
 enum Work {
     Deps(Vec<deps::Set>),
-    Update(Release),
 }
 
 struct Task {
@@ -217,11 +210,8 @@ enum Then {
     EndGame(Vec<u32>),
     /// NVIDIA's shader heap: its file shown (true) or declined; then PLAY goes on.
     NvHeap(bool),
-    Update(Release),
     ClearCache(paths::Layer),
     Reset,
-    /// The new launcher opened, this one closed (after an update).
-    Relaunch,
 }
 
 /// A question or a note, shown in the launcher's own window. Not Windows' message box:
@@ -245,7 +235,6 @@ pub struct App {
     hw_rx: Option<Receiver<Hardware>>,
     page: usize,
     frames: u32,
-    check: Check,
     task: Option<Task>,
     cache_mb: Option<u64>,
     reco_pending_first: bool,
@@ -259,7 +248,11 @@ pub struct App {
 impl App {
     pub fn new(root: Root, lang_arg: Option<String>, page_arg: Option<usize>) -> App {
         let first_open = !root.ini().is_file();
-        let s = Settings::load(&root.ini());
+        let mut s = Settings::load(&root.ini());
+        // The build the root resolved (from launcher.ini's build/builds, or the defaults)
+        // is authoritative: write it back so the settings and the layer never disagree.
+        s.set("build", root.build.clone());
+        s.set("builds", crate::paths::format_builds(&root.builds));
         let lang = Self::lang_of(lang_arg.as_deref().unwrap_or(s.get("ui_language")));
         let page = page_arg.filter(|&p| p < PAGES.len()).unwrap_or_else(|| PAGES.iter().position(|p| p.0 == s.get("last_tab")).unwrap_or(0));
         let layer = root.layer.clone();
@@ -267,7 +260,6 @@ impl App {
         std::thread::spawn(move || {
             let _ = tx.send(system::hardware(layer.as_ref()));
         });
-        let check = if !root.packaged { Check::Dev } else { Check::Idle };
         App {
             saved: s.clone(),
             s,
@@ -277,7 +269,6 @@ impl App {
             hw_rx: Some(rx),
             page,
             frames: 0,
-            check,
             task: None,
             cache_mb: None,
             reco_pending_first: first_open,
@@ -410,13 +401,6 @@ impl App {
                 }
                 self.play(ctx, 5);
             }
-            Then::Update(rel) => {
-                if paths::game_running() {
-                    self.say(fmt(self.t("m_update_bad"), &[self.t("m_close_game")]), Kind::Warning);
-                } else {
-                    self.start_task(Work::Update(rel));
-                }
-            }
             Then::ClearCache(layer) => {
                 services::clear_cache(&layer);
                 self.cache_mb = None;
@@ -424,12 +408,6 @@ impl App {
             Then::Reset => {
                 let dir = self.s.get("game_dir").to_owned();
                 self.s.reset(&dir);
-            }
-            Then::Relaunch => {
-                let _ = self.s.save(&self.root.ini());
-                self.saved = self.s.clone();
-                let _ = std::process::Command::new(self.root.dir.join(paths::LAUNCHER_EXE)).current_dir(&self.root.dir).spawn();
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
     }
@@ -447,20 +425,8 @@ impl App {
         layer.is_some() && play::has_agility(layer) && self.game_state() == GameExe::Ok
     }
 
-    fn start_check(&mut self) {
-        if !self.root.packaged {
-            self.check = Check::Dev;
-            return;
-        }
-        let (tx, rx) = channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(update::latest().map_err(|e| e.to_string()));
-        });
-        self.check = Check::Checking(rx);
-    }
-
-    /// The work of the first frames: the window's title bar, the saves of a folder beside, the
-    /// last crash, the update check.
+    /// The work of the first frames: the window's title bar, the saves of a folder beside and
+    /// the last crash. (No update check: this fork never looks for one, see `update.rs`.)
     fn first_frames(&mut self, ctx: &egui::Context) {
         self.frames += 1;
         if self.frames == 2 {
@@ -473,9 +439,6 @@ impl App {
         self.offer_deps();
         self.offer_saves();
         self.offer_crash();
-        if self.s.get("update_check") == "on" {
-            self.start_check();
-        }
         ctx.request_repaint();
     }
 
@@ -654,7 +617,9 @@ impl App {
                     ("mvfg 4x".to_owned(), "MVFG 4×".to_owned()),
                 ];
                 if self.has_nvidia {
-                    v.push(("dlss 2x".into(), "DLSS 2×".into()));
+                    for n in ["2", "3", "4"] {
+                        v.push((format!("dlss {n}x"), format!("DLSS {n}×")));
+                    }
                 }
                 if play::has_xess(self.root.layer.as_ref()) {
                     for n in ["2", "3", "4"] {
@@ -664,7 +629,13 @@ impl App {
                 v
             }
             "texture_detail" => vec![("full".into(), t("v_full")), ("1 level down".into(), t("v_1down")), ("2 levels down".into(), t("v_2down"))],
-            "stream_budget" => vec![("default".into(), t("v_default")), ("3000".into(), "3000 MB".into()), ("2500".into(), "2500 MB".into()), ("2000".into(), "2000 MB".into())],
+            "stream_budget" | "card_budget" => {
+                let mut v = vec![("default".into(), t("v_default"))];
+                for n in ["4000", "3000", "2500", "2000"] {
+                    v.push((n.into(), format!("{n} MB")));
+                }
+                v
+            }
             "input" => vec![("auto".into(), t("v_auto")), ("mnk".into(), t("v_mnk")), ("pad".into(), t("v_pad"))],
             "mouse_sens" => ["0.5", "0.75", "1.0", "1.25", "1.5", "2.0"]
                 .iter()
@@ -682,8 +653,23 @@ impl App {
     /// PLAY from its check `from` on: 0 the game's file, 1 the memory, 2 the Agility SDK, 3
     /// a game already running, 4 NVIDIA's shader heap, 5 the start. A question stops it; its
     /// Yes goes on from the next check.
+    /// Why the selected build cannot start (no folder, or no engine executable in it).
+    fn build_problem(&self) -> String {
+        match self.root.selected_build() {
+            Some(b) if !b.root.is_dir() => fmt(self.t("build_missing"), &[&b.root.display().to_string()]),
+            _ => self.t("build_no_exe").to_owned(),
+        }
+    }
+
     fn play(&mut self, ctx: &egui::Context, from: u8) {
-        let Some(layer) = self.root.layer.clone() else { return };
+        let Some(layer) = self.root.layer.clone() else {
+            if from == 0 {
+                self.page = 0;
+                let msg = self.build_problem();
+                self.say(msg, Kind::Warning);
+            }
+            return;
+        };
         if from == 0 {
             match self.game_state() {
                 GameExe::Ok => {}
@@ -774,7 +760,6 @@ impl App {
         let progress: Progress = Arc::new(Mutex::new(String::new()));
         let (tx, rx) = channel();
         let p = progress.clone();
-        let root = self.root.clone();
         match &work {
             Work::Deps(sets) => {
                 let sets = sets.clone();
@@ -793,12 +778,6 @@ impl App {
                     let _ = tx.send(Ok(lines));
                 });
             }
-            Work::Update(release) => {
-                let release = release.clone();
-                std::thread::spawn(move || {
-                    let _ = tx.send(update::install(&root, &release, &p).map(|()| Vec::new()).map_err(|e| format!("{e:#}")));
-                });
-            }
         }
         self.task = Some(Task { work, progress, done: rx });
     }
@@ -814,26 +793,10 @@ impl App {
                 self.recommend(true);
             }
         }
-        if let Check::Checking(rx) = &self.check
-            && let Ok(r) = rx.try_recv()
-        {
-            let mine = update::version_of(&self.root.version);
-            self.check = match r {
-                Ok(Some(rel)) if mine.is_some_and(|m| rel.version > m) => Check::New(rel),
-                Ok(_) => Check::Latest,
-                Err(e) => Check::Failed(e),
-            };
-        }
         let finished = self.task.as_ref().and_then(|t| t.done.try_recv().ok());
         if let Some(result) = finished {
             let task = self.task.take();
             match (task.map(|t| t.work), result) {
-                (Some(Work::Update(rel)), Ok(_)) => {
-                    self.say_then(fmt(self.t("m_update_done"), &[&rel.version_text()]), Kind::Info, Then::Relaunch);
-                }
-                (Some(Work::Update(_)), Err(e)) => {
-                    self.say(fmt(self.t("m_update_bad"), &[&e]), Kind::Warning);
-                }
                 (Some(Work::Deps(_)), Err(e)) => {
                     self.say(e, Kind::Warning);
                 }
@@ -852,21 +815,9 @@ impl App {
                 self.s.set("game_dir", p.display().to_string().trim_end_matches('\\'));
             }
         }
-        if self.task.is_some() || matches!(self.check, Check::Checking(_)) || self.hw_rx.is_some() || self.folder_rx.is_some() {
+        if self.task.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
-    }
-
-    fn on_update(&mut self) {
-        let Check::New(rel) = &self.check else {
-            self.start_check();
-            return;
-        };
-        let rel = rel.clone();
-        let bytes = clancy_net::size(&rel.zip_url()).unwrap_or(18 << 20);
-        let mb = ((bytes as f64) / f64::from(1u32 << 20)).round().max(1.0);
-        let ask = fmt(self.t("m_update"), &[&self.root.version, &rel.version_text(), &format!("{mb:.0}")]);
-        self.ask(ask, Kind::Question, Then::Update(rel));
     }
 
     fn keys(&mut self, ctx: &egui::Context) -> bool {
@@ -1039,10 +990,15 @@ impl App {
     fn toggle_card(&mut self, ui: &mut egui::Ui, key: &str, title: &str, note: &str, enabled: bool) {
         let (on, off) = (self.t("on"), self.t("off"));
         let mut v = self.s.on(key);
+        let before = v;
         card(ui, self.t(title), if note.is_empty() { "" } else { self.t(note) }, enabled, |ui| {
             if toggle(ui, &mut v, on, off) {}
         });
         self.s.set(key, if v { "on" } else { "off" });
+        // A hand change of a preset key ends the "nosso" preset (see Settings::PRESET_KEYS).
+        if v != before && crate::settings::PRESET_KEYS.contains(&key) {
+            self.s.set("preset", "");
+        }
     }
 
     fn picker_card(&mut self, ui: &mut egui::Ui, key: &str, title: &str, note: &str, enabled: bool) -> bool {
@@ -1056,8 +1012,14 @@ impl App {
             // An unknown value (an older one, a DLSS choice on another card) is the first.
             if !values.contains(&cur) && !values.is_empty() {
                 cur = values[0].clone();
+                changed = true;
             }
             self.s.set(key, cur);
+        }
+        // A hand change of a preset key ends the "nosso" preset (applying the preset
+        // itself sets the values directly, never through a picker, so it stays active).
+        if changed && crate::settings::PRESET_KEYS.contains(&key) {
+            self.s.set("preset", "");
         }
         changed
     }
@@ -1065,10 +1027,7 @@ impl App {
     fn header(&mut self, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
         let brand = paint_text(ui, pos2(rect.left() + 20.0, rect.top() + 10.0), Align2::LEFT_TOP, "CLANCY", cond(25.0), c::TEXT);
-        let (sub, color) = match &self.check {
-            Check::New(r) => (format!("v{}  ·  {}", self.root.version, fmt(self.t("upd_banner"), &[&r.version_text()])), c::ACCENT),
-            _ => (format!("v{}  ·  {}", self.root.version, self.t("subtitle")), c::SUB),
-        };
+        let (sub, color) = (format!("v{}  ·  {}", self.root.version, self.t("subtitle")), c::SUB);
         paint_text(ui, pos2(rect.left() + 23.0, brand.bottom() - 4.0), Align2::LEFT_TOP, &sub, desc(), color);
         // The language, then the status pill to its left.
         let mut lang_value = match self.lang {
@@ -1205,18 +1164,43 @@ impl App {
     // ---- pages ----
 
     fn page_game(&mut self, ui: &mut egui::Ui) {
-        if let Check::New(r) = &self.check {
-            let title = fmt(self.t("home_upd"), &[&r.version_text()]);
-            let b = fmt(self.t("b_update"), &[&r.version_text()]);
-            let mut go = false;
-            card(ui, &title, self.t("home_upd_note"), self.task.is_none(), |ui| {
-                go = button(ui, &b, false, 120.0, 32.0).clicked();
+        head(ui, self.t("grp_game"), true);
+        // The build selector: the named builds of launcher.ini's `builds` list; the
+        // choice is persisted as `build` and resolves the layer PLAY starts.
+        {
+            let names: Vec<String> = self.root.builds.iter().map(|b| b.name.clone()).collect();
+            let labels: Vec<String> = self
+                .root
+                .builds
+                .iter()
+                .map(|b| {
+                    if b.root.is_dir() {
+                        b.name.clone()
+                    } else {
+                        format!("{} ({})", b.name, self.t("not_found"))
+                    }
+                })
+                .collect();
+            let mut cur = self.s.get("build").to_owned();
+            if cur.is_empty() {
+                cur = self.root.build.clone();
+            }
+            let note = match (self.root.selected_build(), &self.root.layer) {
+                (_, Some(layer)) if layer.optiscaler => self.t("build_opti_note").to_owned(),
+                (Some(b), None) if !b.root.is_dir() => fmt(self.t("build_missing"), &[&b.root.display().to_string()]),
+                (Some(b), None) => format!("{} — {}", self.t("build_note"), b.root.display()),
+                (_, Some(_)) => self.t("build_note").to_owned(),
+                _ => self.t("build_note").to_owned(),
+            };
+            let mut changed = false;
+            card(ui, self.t("build"), &note, true, |ui| {
+                changed = picker(ui, "build", &names, &labels, &mut cur, 340.0);
             });
-            if go {
-                self.on_update();
+            if changed && self.root.select_build(&cur) {
+                self.s.set("build", self.root.build.clone());
+                self.cache_mb = None;
             }
         }
-        head(ui, self.t("grp_game"), true);
         // The game folder: a field and Browse.
         let mut dir = self.s.get("game_dir").to_owned();
         let mut browse = false;
@@ -1284,7 +1268,7 @@ impl App {
         let found = self.t("found").to_owned();
         match l {
             Some(layer) => rows.push(("st_layer", Dot::Good, found.clone(), layer.exe.display().to_string(), None)),
-            None => rows.push(("st_layer", Dot::Bad, self.t("not_found").to_owned(), String::new(), None)),
+            None => rows.push(("st_layer", Dot::Bad, self.build_problem(), self.root.selected_build().map_or_else(String::new, |b| b.root.display().to_string()), None)),
         }
         if play::has_agility(l) {
             rows.push(("st_agility", Dot::Good, found.clone(), l.map(|l| l.bin.join("D3D12").join("D3D12Core.dll").display().to_string()).unwrap_or_default(), None));
@@ -1307,6 +1291,11 @@ impl App {
             rows.push(("st_xess", Dot::Good, found.clone(), l.map(|l| l.bin.join("xess").display().to_string()).unwrap_or_default(), None));
         } else {
             rows.push(("st_xess", Dot::Warn, self.t("xess_missing").to_owned(), String::new(), Some(deps::Set::Xess)));
+        }
+        if play::has_streamline(l) {
+            rows.push(("st_streamline", Dot::Good, found.clone(), l.map(|l| l.bin.join("streamline").display().to_string()).unwrap_or_default(), None));
+        } else {
+            rows.push(("st_streamline", Dot::Warn, self.t("streamline_missing").to_owned(), String::new(), None));
         }
         let dir = self.s.get("game_dir").trim().to_owned();
         let game = match self.game_state() {
@@ -1425,7 +1414,20 @@ impl App {
                         self.s.set("upscaler", value);
                         self.s.set("fsr_version", "newest");
                         self.s.set("sharpening", "default");
+                        self.s.set("preset", "");
                     }
+                }
+                // The "nosso" preset: the 8 GB profile (see Settings::apply_nosso_preset);
+                // while it is active PLAY also writes the [untested] quality keys.
+                let sel_nosso = self.s.nosso_active();
+                let r_nosso = egui::Button::new(RichText::new(self.t("pre_nosso")).font(head_font(10.0)).color(if sel_nosso { c::TEXT } else { c::SUB }))
+                    .fill(c::FIELD)
+                    .stroke(Stroke::new(if sel_nosso { 1.5 } else { 1.0 }, if sel_nosso { c::ACCENT } else { c::FIELD_LINE }))
+                    .corner_radius(CornerRadius::same(5))
+                    .min_size(vec2(60.0, 30.0))
+                    .ui(ui);
+                if r_nosso.on_hover_text(self.t("pre_nosso")).clicked() {
+                    self.s.apply_nosso_preset();
                 }
                 ui.label(RichText::new(self.t("presets")).font(desc()).color(c::SUB));
             });
@@ -1442,9 +1444,15 @@ impl App {
         } else if !up.ends_with(" native") && up != "game taa" {
             banner(ui, self.t("upscaling_note"), false);
         }
+        // On an OptiScaler build, an `extra` that moves LARP_FG_BACKEND off streamline
+        // kills the XeFG route (the layer would ask NGX instead of Streamline).
+        if self.root.layer.as_ref().is_some_and(|l| l.optiscaler) && play::extra_fg_backend_off_streamline(&self.s) {
+            banner(ui, self.t("fg_opti_ngx_warn"), true);
+        }
         head(ui, self.t("grp_memory"), false);
         self.picker_card(ui, "texture_detail", "texture", "texture_note", true);
         self.picker_card(ui, "stream_budget", "budget", "budget_note", true);
+        self.picker_card(ui, "card_budget", "budget_card", "budget_card_note", true);
     }
 
     fn page_controls(&mut self, ui: &mut egui::Ui) {
@@ -1518,36 +1526,10 @@ impl App {
                 act = "page";
             }
         });
-        let note = format!(
-            "{}{}",
-            fmt(self.t("upd_current"), &[&self.root.version]),
-            match &self.check {
-                Check::Idle => String::new(),
-                Check::Checking(_) => self.t("upd_checking").to_owned(),
-                Check::Latest => self.t("upd_latest").to_owned(),
-                Check::New(r) => fmt(self.t("upd_new"), &[&r.version_text()]),
-                Check::Failed(e) => fmt(self.t("upd_failed"), &[e]),
-                Check::Dev => self.t("upd_dev").to_owned(),
-            }
-        );
-        let upd_label = match &self.check {
-            Check::New(r) => fmt(self.t("b_update"), &[&r.version_text()]),
-            _ => self.t("b_check").to_owned(),
-        };
-        let can = !matches!(self.check, Check::Dev | Check::Checking(_)) && self.task.is_none();
-        card(ui, self.t("t_update"), &note, true, |ui| {
-            ui.add_enabled_ui(can, |ui| {
-                if button(ui, &upd_label, false, bw, 32.0).clicked() {
-                    act = "update";
-                }
-            });
-        });
-        if let Some(task) = &self.task
-            && let Work::Update(_) = task.work
-        {
-            let p = task.progress.lock().map(|p| p.clone()).unwrap_or_default();
-            banner(ui, &format!("… {p}"), false);
-        }
+        // Informative only in this fork: there is no update check and no button, so no
+        // upstream release can ever be installed over the build folders from here.
+        let note = format!("{}{}", fmt(self.t("upd_current"), &[&self.root.version]), self.t("upd_disabled"));
+        card(ui, self.t("t_update"), &note, true, |_| {});
         if matches!(act, "logs" | "saves" | "zip" | "cache") && layer.is_none() {
             self.say(self.t("m_no_layer"), Kind::Warning);
             return;
@@ -1579,7 +1561,6 @@ impl App {
             }
             "reset" => self.ask(self.t("m_reset"), Kind::Question, Then::Reset),
             "page" => paths::open(paths::REPO_URL),
-            "update" => self.on_update(),
             _ => {}
         }
     }

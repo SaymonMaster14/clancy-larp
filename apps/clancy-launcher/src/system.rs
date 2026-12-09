@@ -89,9 +89,14 @@ fn screen() -> (u32, u32, u32) {
     (mode.dmPelsWidth.max(1), mode.dmPelsHeight.max(1), if mode.dmDisplayFrequency > 1 { mode.dmDisplayFrequency } else { 60 })
 }
 
-/// What `clancy.exe adapter` says: the card the layer runs on (`name\tMiB\t0xVVVV`).
+/// What `clancy.exe adapter` says: the card the layer runs on (`name\tMiB\t0xVVVV`). Only
+/// the upstream executable is run for this: this fork does not execute jaylu/larp merely
+/// to probe the GPU (the registry adapters below answer instead, as JayLu does).
 fn layer_adapter(layer: &Layer) -> Option<(String, f64)> {
     use std::os::windows::process::CommandExt;
+    if !layer.exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("clancy.exe")) {
+        return None;
+    }
     let out = std::process::Command::new(&layer.exe).arg("adapter").creation_flags(0x0800_0000).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     let line = text.lines().rev().find(|l| l.contains('\t'))?;

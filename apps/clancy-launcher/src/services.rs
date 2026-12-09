@@ -80,7 +80,8 @@ pub fn log_zip(layer: &Layer) -> Option<PathBuf> {
     let _ = std::process::Command::new(&layer.exe)
         .arg("zip-logs")
         .current_dir(&layer.home)
-        .env("CLANCY_DATA_DIR", layer.home.join("data"))
+        .env("LARP_DATA_DIR", layer.home.join("data"))
+        .env_remove("CLANCY_DATA_DIR")
         .creation_flags(CREATE_NO_WINDOW)
         .status();
     let zip = std::fs::read_dir(layer.home.join("logs"))
@@ -120,25 +121,27 @@ fn saves_in(data: &Path) -> (usize, Option<std::time::SystemTime>) {
     (n, newest)
 }
 
-/// A Clancy folder beside this one with saves, when this one has none: (folder, files, newest).
+/// Another listed build with saves, when the selected one has none: (folder, files, newest).
+/// (Upstream looked beside the launcher for release folders; here the builds of the
+/// selector are the neighbours.)
 pub fn other_saves(root: &Root) -> Option<(PathBuf, usize, i64)> {
     let layer = root.layer.as_ref()?;
-    if !root.packaged || saves_in(&layer.home.join("data")).0 > 0 {
+    if saves_in(&layer.home.join("data")).0 > 0 {
         return None;
     }
-    let parent = root.dir.parent()?;
+    let selected = root.selected_build();
     let mut best: Option<(PathBuf, usize, std::time::SystemTime)> = None;
-    for e in std::fs::read_dir(parent).ok()?.flatten() {
-        let p = e.path();
-        if p == root.dir || !p.join("bin").join("clancy.exe").is_file() {
+    for entry in &root.builds {
+        if selected.is_some_and(|s| s.name.eq_ignore_ascii_case(&entry.name)) {
             continue;
         }
+        let p = &entry.root;
         let (n, newest) = saves_in(&p.join("data"));
         if let Some(t) = newest
             && n > 0
             && best.as_ref().is_none_or(|b| t > b.2)
         {
-            best = Some((p, n, t));
+            best = Some((p.clone(), n, t));
         }
     }
     let (p, n, t) = best?;
@@ -173,6 +176,11 @@ pub fn clear_cache(layer: &Layer) {
 /// driver's, where no profile sets it); `None` where it cannot be asked.
 pub fn nv_heap_mb(layer: &Layer) -> Option<u32> {
     use std::os::windows::process::CommandExt;
+    // Only the upstream executable is asked: this fork does not run jaylu/larp just to
+    // probe a profile (the check then simply does not ask, as on an unreadable heap).
+    if !layer.exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("clancy.exe")) {
+        return None;
+    }
     let out = std::process::Command::new(&layer.exe).arg("nv-profile").creation_flags(CREATE_NO_WINDOW).output().ok()?;
     if !out.status.success() {
         return None;

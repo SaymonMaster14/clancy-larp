@@ -2,9 +2,10 @@
 //! no script behind it.
 //!
 //! Arguments: `--lang en|pt` (the launcher's language, over `launcher.ini`); `--page 0..5` (the
-//! page it opens on); `--dry-run` (no window: prints what PLAY would write and start, to the
-//! console it was started from); `--update` (no window: what the update button does, told
-//! there); `--get-deps` (no window: the DLLs a new folder is offered, fetched and checked).
+//! page it opens on); `--dry-run` (no window: prints what PLAY would write and start for the
+//! selected build, to the console it was started from); `--update` (no window: updates are
+//! disabled in this fork, it only says so); `--get-deps` (no window: the DLLs a new folder is
+//! offered, fetched and checked).
 #![windows_subsystem = "windows"]
 
 mod deps;
@@ -51,32 +52,40 @@ fn main() -> eframe::Result<()> {
     )
 }
 
-/// `--dry-run`: the files and the environment PLAY would write and the command it would start,
-/// printed to the console this was started from; 1 when there is no layer or no game folder.
+/// `--dry-run`: the files and the environment PLAY would write and the command it would start
+/// for the selected build, printed to the console this was started from; 1 when the selected
+/// build has no engine executable or there is no game folder.
 fn dry_run(root: &paths::Root) -> i32 {
     use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
     // SAFETY: the parent's console, if it has one.
     unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
     let s = settings::Settings::load(&root.ini());
+    let selected = root.selected_build();
+    if let Some(b) = selected {
+        println!("build: {} ({})", b.name, b.root.display());
+    }
     let Some(layer) = &root.layer else {
-        println!("clancy.exe not found (bin\\clancy.exe, or clancy.exe beside the launcher)");
+        match selected {
+            Some(b) if !b.root.is_dir() => println!("build folder not found: {}", b.root.display()),
+            Some(b) => println!("no engine executable in {} (bin\\jaylu.exe, bin\\larp.exe, bin\\clancy.exe, or at its root)", b.root.display()),
+            None => println!("no build selected"),
+        }
         return 1;
     };
     if paths::game_exe(s.get("game_dir")) != paths::GameExe::Ok {
         println!("game folder not set or wrong in {}", root.ini().display());
         return 1;
     }
-    if let Some(id) = paths::title_id(s.get("game_dir")) {
-        let (file, menu) = play::menu_choices(&s, Some(layer));
-        let data = layer.home.join("data").join(&id);
-        for (name, values) in [("settings.ini", &file), ("menu_style.ini", &menu)] {
-            for (k, v) in values {
-                println!("{}: {k} = {v}", data.join(name).display());
-            }
-        }
+    let id = paths::title_id(s.get("game_dir")).unwrap_or_else(|| play::FALLBACK_TITLE_ID.to_owned());
+    let data = layer.home.join("data").join(&id);
+    for (sec, k, v) in play::settings_choices(&s, Some(layer)) {
+        println!("{}: [{sec}] {k} = {v}", data.join("settings.ini").display());
     }
-    let id = paths::title_id(s.get("game_dir"));
-    for (k, v) in play::environment(&s, layer, id.is_some(), &paths::stamp_now()) {
+    let (_, menu) = play::menu_choices(&s, Some(layer));
+    for (k, v) in &menu {
+        println!("{}: {k} = {v}", data.join("menu_style.ini").display());
+    }
+    for (k, v) in play::environment(&s, layer) {
         println!("{k}={v}");
     }
     println!("{} {}", layer.exe.display(), play::arguments(&s).join(" "));
@@ -84,44 +93,14 @@ fn dry_run(root: &paths::Root) -> i32 {
     0
 }
 
-/// `--update`: the latest release checked and, if newer, installed over this folder, as the
-/// window's update does; 0 when up to date or updated.
-fn update_now(root: &paths::Root) -> i32 {
+/// `--update`: updates are disabled in this fork (an upstream release must never overwrite
+/// the build folders around the launcher); it only says so, and touches nothing.
+fn update_now(_root: &paths::Root) -> i32 {
     use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
     // SAFETY: the parent's console, if it has one.
     unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
-    if !root.packaged {
-        println!("not a release folder (no bin\\clancy.exe beside the launcher)");
-        return 1;
-    }
-    let release = match update::latest() {
-        Ok(Some(r)) => r,
-        Ok(None) => {
-            println!("no release found");
-            return 1;
-        }
-        Err(e) => {
-            println!("check failed: {e:#}");
-            return 1;
-        }
-    };
-    let mine = update::version_of(&root.version);
-    println!("installed {}, latest {}", root.version, release.version_text());
-    if !mine.is_some_and(|m| release.version > m) {
-        println!("up to date");
-        return 0;
-    }
-    let progress: update::Progress = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-    match update::install(root, &release, &progress) {
-        Ok(()) => {
-            println!("updated to {}", release.version_text());
-            0
-        }
-        Err(e) => {
-            println!("update failed: {e:#}");
-            1
-        }
-    }
+    println!("updates are disabled in this fork: build folders are never overwritten from here (update by hand from the fork's page)");
+    1
 }
 
 /// `--get-deps`: the Agility SDK, FSR and (with an NVIDIA card) DLSS into the layer's `bin`, as
@@ -131,7 +110,7 @@ fn get_deps(root: &paths::Root) -> i32 {
     // SAFETY: the parent's console, if it has one.
     unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
     let Some(layer) = &root.layer else {
-        println!("clancy.exe not found");
+        println!("no engine executable in the selected build");
         return 1;
     };
     let mut sets = vec![deps::Set::Agility, deps::Set::Fsr];
