@@ -121,13 +121,13 @@ impl Settings {
     }
 
     /// Applies the "Série S — 8 GB (nosso)" preset (the 8 GB card profile: Series S,
-    /// 1664x936, DLSS quality, DLSS 3x frame generation, texture one level down, both
+    /// 1600x900, DLSS quality, DLSS 3x frame generation, texture one level down, both
     /// budgets at 4000 MB, borderless, intro skipped) and marks it active (`preset =
     /// nosso`), which is what makes PLAY also write the `[untested]` quality keys.
     pub fn apply_nosso_preset(&mut self) {
         for (k, v) in [
             ("console", "series-s"),
-            ("resolution", "1664x936"),
+            ("resolution", "1600x900"),
             ("upscaler", "dlss quality"),
             ("sharpening", "default"),
             ("frame_generation", "dlss 3x"),
@@ -184,7 +184,7 @@ mod tests {
         s.apply_nosso_preset();
         assert!(s.nosso_active());
         assert_eq!(s.get("console"), "series-s");
-        assert_eq!(s.get("resolution"), "1664x936");
+        assert_eq!(s.get("resolution"), "1600x900");
         assert_eq!(s.get("upscaler"), "dlss quality");
         assert_eq!(s.get("frame_generation"), "dlss 3x");
         assert_eq!(s.get("texture_detail"), "1 level down");

@@ -511,7 +511,7 @@ mod tests {
         assert_eq!(unt[14], ("volumetrics_lighting_quality", "default"));
         assert!(entries.iter().all(|(_, k, _)| *k != "darner_mouse"));
         let pic: Vec<(&str, &str)> = entries.iter().filter(|(sec, _, _)| *sec == "picture").map(|(_, k, v)| (*k, v.as_str())).collect();
-        assert!(pic.contains(&("resolution", "1664x936")));
+        assert!(pic.contains(&("resolution", "1600x900")));
         assert!(pic.contains(&("upscaler", "dlss")));
         assert!(pic.contains(&("frame_generation", "3x")));
         // Without the preset: no [untested] at all.
